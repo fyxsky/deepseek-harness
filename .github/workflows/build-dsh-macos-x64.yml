@@ -1,0 +1,286 @@
+name: build-dsh-macos-x64
+
+# 在 GitHub 托管的 Intel Mac runner 上编译 DSH 的 macOS x86_64 产物，
+# 并发布成 release（带官方更新说明），供本地更新器读取。
+#
+# 放置位置：fork 仓库的 .github/workflows/build-dsh-macos-x64.yml
+#
+# 触发：
+#   1. 手动：Actions → build-dsh-macos-x64 → Run workflow（可指定 tag）
+#   2. 定时：每 30 分钟检查一次上游最新 tag；没发过的 tag 才真正构建（检查步骤几秒结束）
+#
+# 产物 release：tag 与上游一致，附件为
+#   - DeepSeek-Harness-mac-x64-<tag>.zip（保留符号链接与签名）
+#   - deepseek-harness-<version>-mac-x64-unsigned.dmg
+#   - SHA256SUMS.txt
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '上游 release tag，留空则自动取最新'
+        required: false
+        type: string
+      force:
+        description: '已有同 tag release 时仍然重建'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '*/30 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-dsh-macos-x64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: deepseek-ai/deepseek-harness
+  NODE_VERSION: '24.22.3'
+  PNPM_VERSION: '11.28.5'
+  LEFTHOOK: '0'
+
+jobs:
+  build:
+    # macos-15-intel / macos-26-intel 是 GitHub 目前仅有的 x86_64 macOS runner
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+
+    steps:
+      - name: 环境检查
+        run: |
+          uname -m
+          sw_vers
+          df -h /
+          xcodebuild -version
+
+      - name: 解析目标 tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            # 上游全是 pre-release，releases/latest 取不到，用列表第一条
+            TAG="$(gh api "repos/${UPSTREAM}/releases" --jq '.[0].tag_name')"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "resolved tag: $TAG"
+
+      - name: 检查是否已发布
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "release ${TAG} 已存在，跳过构建"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 检出上游源码
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" \
+            "https://github.com/${UPSTREAM}.git" "$RUNNER_TEMP/dsh-src"
+          cd "$RUNNER_TEMP/dsh-src"
+          echo "HEAD: $(git rev-parse HEAD)"
+          echo "describe: $(git describe --tags --exact-match)"
+          node -e "const p=require('./package.json');console.log('version:',p.version,'engines:',JSON.stringify(p.engines))"
+
+      - uses: pnpm/action-setup@v4
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v4
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 恢复依赖与打包缓存
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/dsh-pnpm-store
+            ${{ runner.temp }}/dsh-package-cache
+          key: dsh-${{ steps.tag.outputs.tag }}
+          restore-keys: |
+            dsh-
+
+      - name: 安装依赖
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src
+        env:
+          PNPM_STORE_DIR: ${{ runner.temp }}/dsh-pnpm-store
+        run: |
+          set -euo pipefail
+          node -v
+          pnpm -v
+          pnpm config set store-dir "$PNPM_STORE_DIR"
+          pnpm install --frozen-lockfile
+          df -h /
+
+      - name: 写入无 smoke 的打包入口
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        run: |
+          set -euo pipefail
+          cat > scripts/finish-local-package.ts <<'TS_EOF'
+          /**
+           * CI helper: finish a mac-x64 unsigned package without the LibreOffice
+           * smoke gate. Mirrors package-target.ts's unsigned macOS path but passes
+           * --defer-runtime-smoke and skips smoke-packaged-runtime.ts.
+           */
+          import { spawn } from 'node:child_process'
+          import { readFileSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+          import { desktopArtifactOutput, desktopTargetBuildPaths } from './desktop-build-paths.mjs'
+          import { localMacOSPackageEnvironment } from './desktop-package-environment.mjs'
+          import { macOSDownloadEnvironment, resolveMacOSPackageSettings } from './macos-package-settings.mjs'
+          import { DESKTOP_BUILD_VERSION_ENV } from './desktop-build-version.mjs'
+          import { desktopBuildCommitEnvironment, readDesktopBuildCommit } from './desktop-build-commit.mjs'
+          import {
+            desktopElectronBuilderArguments,
+            desktopElectronBuilderEnvironment,
+            resolveDesktopPackageTarget,
+          } from './package-target.ts'
+
+          const APP_ROOT = resolve(import.meta.dirname, '..')
+          const REPOSITORY_ROOT = resolve(APP_ROOT, '..', '..')
+          const TARGET = resolveDesktopPackageTarget('mac-x64')
+
+          const productVersion = (JSON.parse(readFileSync(join(APP_ROOT, 'package.json'), 'utf8')) as { version: string }).version
+          const environment = localMacOSPackageEnvironment()
+          environment[DESKTOP_BUILD_VERSION_ENV] = productVersion
+          Object.assign(environment, desktopBuildCommitEnvironment(readDesktopBuildCommit(REPOSITORY_ROOT)))
+
+          const mac = resolveMacOSPackageSettings(environment)
+          const buildPaths = desktopTargetBuildPaths(TARGET.name, environment)
+          const artifactsRoot = desktopArtifactOutput(buildPaths, { unsigned: true }).directory
+
+          const targetEnv: NodeJS.ProcessEnv = {
+            ...desktopElectronBuilderEnvironment(environment, true),
+            DSH_DESKTOP_MACOS_SKIP_NOTARIZATION: '0',
+            DSH_DESKTOP_TARGET_PLATFORM: TARGET.platform,
+            DSH_DESKTOP_TARGET_ARCH: TARGET.arch,
+          }
+          const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
+          const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, true)
+
+          function run(args: readonly string[], env: NodeJS.ProcessEnv): Promise<void> {
+            return new Promise((resolvePromise, reject) => {
+              process.stdout.write(`\n$ pnpm ${args.join(' ')}\n`)
+              const child = spawn('pnpm', args, { cwd: APP_ROOT, env, stdio: 'inherit' })
+              child.on('error', reject)
+              child.on('exit', code => code === 0
+                ? resolvePromise()
+                : reject(new Error(`pnpm ${args.join(' ')} exited with ${String(code)}`)))
+            })
+          }
+
+          process.stdout.write(`desktop package: ${TARGET.name} local unsigned ${productVersion}\n`)
+          await run(['run', 'prepare:packages'], targetEnv)
+          await run(['run', 'prepare:dsh', '--defer-runtime-smoke'], downloadEnv)
+          await run(desktopElectronBuilderArguments(TARGET, false), electronBuilderEnv)
+
+          process.stdout.write(`\nAPP: ${join(artifactsRoot, 'mac', 'DeepSeek Harness.app')}\n`)
+          TS_EOF
+          wc -l scripts/finish-local-package.ts
+
+      - name: 编译并打包
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        env:
+          DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-package-cache
+        run: |
+          set -euo pipefail
+          pnpm exec tsx scripts/finish-local-package.ts
+          df -h /
+
+      - name: 校验产物
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        run: |
+          set -euo pipefail
+          OUT=".desktop-build/targets/mac-x64/unsigned-artifacts"
+          APP="$OUT/mac/DeepSeek Harness.app"
+          test -d "$APP" || { echo "missing app bundle"; exit 1; }
+
+          echo "=== Info.plist ==="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+          echo "=== arch ==="
+          file -b "$APP/Contents/MacOS/DeepSeek Harness"
+          echo "=== runtime ==="
+          cat "$APP/Contents/Resources/runtime/versions.json"
+          echo "=== codesign ==="
+          codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 || true
+          echo "=== smoke: CLI --version ==="
+          ELECTRON_RUN_AS_NODE=1 "$APP/Contents/MacOS/DeepSeek Harness" \
+            "$APP/Contents/Resources/runtime/cli/bin/dsh" --version
+          du -sh "$APP"
+
+      - name: 打包发布件
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OUT=".desktop-build/targets/mac-x64/unsigned-artifacts"
+          STAGE="$RUNNER_TEMP/release"
+          mkdir -p "$STAGE"
+          # ditto 保留符号链接、扩展属性与签名封条
+          ditto -c -k --sequesterRsrc --keepParent "$OUT/mac/DeepSeek Harness.app" \
+            "$STAGE/DeepSeek-Harness-mac-x64-${TAG}.zip"
+          cp "$OUT"/*.dmg "$STAGE/" 2>/dev/null || echo "no dmg"
+          ( cd "$STAGE" && shasum -a 256 * > SHA256SUMS.txt )
+          ls -lh "$STAGE"
+
+      - name: 生成 release notes
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "> Intel (x86_64) 构建，由 GitHub Actions 从上游 \`${UPSTREAM}\` 的 \`${TAG}\` 编译。"
+            echo "> 未签名（ad-hoc），安装后如被 Gatekeeper 拦截执行 \`xattr -cr\`。"
+            echo
+            echo "---"
+            echo
+            gh api "repos/${UPSTREAM}/releases/tags/${TAG}" --jq '.body' || echo "(上游 release notes 获取失败)"
+          } > "$RUNNER_TEMP/notes.md"
+          head -20 "$RUNNER_TEMP/notes.md"
+
+      - name: 发布 release
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --title "DSH ${TAG} · macOS Intel (x86_64)" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --prerelease \
+            "$RUNNER_TEMP"/release/*
