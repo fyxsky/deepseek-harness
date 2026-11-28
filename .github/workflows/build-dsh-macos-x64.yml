@@ -271,30 +271,23 @@ jobs:
           NOTES="$RUNNER_TEMP/notes.md"
 
           if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
-            ID="$(gh api "repos/$REPO/releases/tags/$TAG" --jq .id)"
-            echo "release $TAG exists (id=$ID); will overwrite assets"
+            echo "release $TAG already exists; reusing it"
           else
-            ID="$(gh api -X POST "repos/$REPO/releases" \
+            # 直接走 REST API 建 release，不依赖本地 .git（job 里没有 checkout）。
+            gh api -X POST "repos/$REPO/releases" \
               -f tag_name="$TAG" \
               -f target_commitish="$GITHUB_REF_NAME" \
               -f name="DSH ${TAG} · macOS Intel (x86_64)" \
               -F prerelease=true \
-              -f body="$(cat "$NOTES")" \
-              --jq .id)"
-            echo "created release $TAG (id=$ID)"
+              -f body="$(cat "$NOTES")" >/dev/null
+            echo "created release $TAG"
           fi
 
-          for f in "$RUNNER_TEMP"/release/*; do
-            name="$(basename "$f")"
-            old="$(gh api "repos/$REPO/releases/$ID/assets?name=$name" --jq .id 2>/dev/null || true)"
-            if [ -n "${old:-}" ] && [ "$old" != "null" ]; then
-              gh api -X DELETE "repos/$REPO/releases/assets/$old" >/dev/null
-              echo "deleted previous asset $name"
-            fi
-            gh api -X POST "repos/$REPO/releases/$ID/assets?name=$name" \
-              -H "Content-Type: application/octet-stream" \
-              --input "$f" >/dev/null
-            echo "uploaded $name ($(du -h "$f" | cut -f1))"
-          done
+          # 上传用 gh release upload：它内部走 uploads.github.com，
+          # 直接 POST api.github.com/releases/<id>/assets 会返回 404。
+          # -R 让它在没有本地仓库的目录里也能工作；--clobber 覆盖同名资产。
+          ls -lh "$RUNNER_TEMP"/release/
+          gh release upload "$TAG" -R "$REPO" --clobber "$RUNNER_TEMP"/release/*
 
-          gh api "repos/$REPO/releases/$ID" --jq '"release ready: \(.html_url)  assets=\(.assets|length)"'
+          gh api "repos/$REPO/releases/tags/$TAG" \
+            --jq '"release ready: \(.html_url)  assets=\(.assets|length)", (.assets[] | "  - \(.name)  \(.size) bytes")'
