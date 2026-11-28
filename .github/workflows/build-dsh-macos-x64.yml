@@ -138,81 +138,34 @@ jobs:
           pnpm install --frozen-lockfile
           df -h /
 
-      - name: 写入无 smoke 的打包入口
+      - name: 关闭 LibreOffice smoke 门禁
         if: steps.exists.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        working-directory: ${{ runner.temp }}/dsh-src
         run: |
           set -euo pipefail
-          cat > scripts/finish-local-package.ts <<'TS_EOF'
-          /**
-           * CI helper: finish a mac-x64 unsigned package without the LibreOffice
-           * smoke gate. Mirrors package-target.ts's unsigned macOS path but passes
-           * --defer-runtime-smoke and skips smoke-packaged-runtime.ts.
-           */
-          import { spawn } from 'node:child_process'
-          import { readFileSync } from 'node:fs'
-          import { join, resolve } from 'node:path'
-          import { desktopArtifactOutput, desktopTargetBuildPaths } from './desktop-build-paths.mjs'
-          import { localMacOSPackageEnvironment } from './desktop-package-environment.mjs'
-          import { macOSDownloadEnvironment, resolveMacOSPackageSettings } from './macos-package-settings.mjs'
-          import { DESKTOP_BUILD_VERSION_ENV } from './desktop-build-version.mjs'
-          import { desktopBuildCommitEnvironment, readDesktopBuildCommit } from './desktop-build-commit.mjs'
-          import {
-            desktopElectronBuilderArguments,
-            desktopElectronBuilderEnvironment,
-            resolveDesktopPackageTarget,
-          } from './package-target.ts'
-
-          const APP_ROOT = resolve(import.meta.dirname, '..')
-          const REPOSITORY_ROOT = resolve(APP_ROOT, '..', '..')
-          const TARGET = resolveDesktopPackageTarget('mac-x64')
-
-          const productVersion = (JSON.parse(readFileSync(join(APP_ROOT, 'package.json'), 'utf8')) as { version: string }).version
-          const environment = localMacOSPackageEnvironment()
-          environment[DESKTOP_BUILD_VERSION_ENV] = productVersion
-          Object.assign(environment, desktopBuildCommitEnvironment(readDesktopBuildCommit(REPOSITORY_ROOT)))
-
-          const mac = resolveMacOSPackageSettings(environment)
-          const buildPaths = desktopTargetBuildPaths(TARGET.name, environment)
-          const artifactsRoot = desktopArtifactOutput(buildPaths, { unsigned: true }).directory
-
-          const targetEnv: NodeJS.ProcessEnv = {
-            ...desktopElectronBuilderEnvironment(environment, true),
-            DSH_DESKTOP_MACOS_SKIP_NOTARIZATION: '0',
-            DSH_DESKTOP_TARGET_PLATFORM: TARGET.platform,
-            DSH_DESKTOP_TARGET_ARCH: TARGET.arch,
-          }
-          const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
-          const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, true)
-
-          function run(args: readonly string[], env: NodeJS.ProcessEnv): Promise<void> {
-            return new Promise((resolvePromise, reject) => {
-              process.stdout.write(`\n$ pnpm ${args.join(' ')}\n`)
-              const child = spawn('pnpm', args, { cwd: APP_ROOT, env, stdio: 'inherit' })
-              child.on('error', reject)
-              child.on('exit', code => code === 0
-                ? resolvePromise()
-                : reject(new Error(`pnpm ${args.join(' ')} exited with ${String(code)}`)))
-            })
-          }
-
-          process.stdout.write(`desktop package: ${TARGET.name} local unsigned ${productVersion}\n`)
-          await run(['run', 'prepare:packages'], targetEnv)
-          await run(['run', 'prepare:dsh', '--defer-runtime-smoke'], downloadEnv)
-          await run(desktopElectronBuilderArguments(TARGET, false), electronBuilderEnv)
-
-          process.stdout.write(`\nAPP: ${join(artifactsRoot, 'mac', 'DeepSeek Harness.app')}\n`)
-          TS_EOF
-          wc -l scripts/finish-local-package.ts
+          # 官方 unsigned macOS 构建也会跑 Office 渲染 smoke，而本机 LibreOffice
+          # 的 xlsx 渲染会挂到 120s 超时。这里只改这一处：让 prepare:dsh 恒定
+          # 跳过 smoke，其余阶段（build / native / pack / prepare:runtime /
+          # prepare:packages / electron-builder）全部走官方原路径。
+          python3 - <<'PATCH'
+          import pathlib
+          p = pathlib.Path("apps/desktop/scripts/package-target.ts")
+          s = p.read_text()
+          old = "...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])"
+          assert old in s, "expected defer-runtime-smoke expression not found"
+          p.write_text(s.replace(old, "'--defer-runtime-smoke'"))
+          print("patched package-target.ts")
+          PATCH
+          grep -n "prepare:dsh" apps/desktop/scripts/package-target.ts
 
       - name: 编译并打包
         if: steps.exists.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        working-directory: ${{ runner.temp }}/dsh-src
         env:
           DSH_DESKTOP_PACKAGE_CACHE_DIR: ${{ runner.temp }}/dsh-package-cache
         run: |
           set -euo pipefail
-          pnpm exec tsx scripts/finish-local-package.ts
+          pnpm run package:desktop:mac:x64:unsigned
           df -h /
 
       - name: 校验产物
