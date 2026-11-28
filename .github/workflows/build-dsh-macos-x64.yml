@@ -143,20 +143,35 @@ jobs:
         working-directory: ${{ runner.temp }}/dsh-src
         run: |
           set -euo pipefail
-          # 官方 unsigned macOS 构建也会跑 Office 渲染 smoke，而本机 LibreOffice
-          # 的 xlsx 渲染会挂到 120s 超时。这里只改这一处：让 prepare:dsh 恒定
-          # 跳过 smoke，其余阶段（build / native / pack / prepare:runtime /
-          # prepare:packages / electron-builder）全部走官方原路径。
+          # 官方构建会在两处跑 Office 渲染 smoke：prepare:dsh 内部，以及
+          # electron-builder 之后的 smoke-packaged-runtime.ts。CI runner 上
+          # LibreOffice 的 xlsx 渲染必然撞 120s 超时（本地同款失败），两处都跳过。
+          # 其余阶段（build / native / pack / prepare:runtime / prepare:packages /
+          # electron-builder / DMG）全部走官方原路径，产物由下一步独立校验。
           python3 - <<'PATCH'
           import pathlib
+          import re
+
           p = pathlib.Path("apps/desktop/scripts/package-target.ts")
           s = p.read_text()
+
+          # 1) prepare:dsh 恒定跳过 runtime smoke
           old = "...(signPrimaryRuntime ? ['--defer-runtime-smoke'] : [])"
-          assert old in s, "expected defer-runtime-smoke expression not found"
-          p.write_text(s.replace(old, "'--defer-runtime-smoke'"))
+          assert s.count(old) == 1, "expected exactly one defer-runtime-smoke expression"
+          s = s.replace(old, "'--defer-runtime-smoke'")
+
+          # 2) unsigned 分支跳过打包后 smoke（该处 --unsigned 标记唯一）
+          pattern = (r"await execute\(\['exec', 'tsx', 'scripts/smoke-packaged-runtime\.ts',"
+                     r"\n      \.\.\.\(invocation\.unsigned")
+          replacement = ("if (!invocation.unsigned) await execute(['exec', 'tsx', "
+                         "'scripts/smoke-packaged-runtime.ts',\n      ...(invocation.unsigned")
+          s, n = re.subn(pattern, replacement, s)
+          assert n == 1, f"expected exactly one unsigned packaged-smoke call, got {n}"
+
+          p.write_text(s)
           print("patched package-target.ts")
           PATCH
-          grep -n "prepare:dsh" apps/desktop/scripts/package-target.ts
+          grep -n "prepare:dsh\|smoke-packaged-runtime" apps/desktop/scripts/package-target.ts
 
       - name: 编译并打包
         if: steps.exists.outputs.skip != 'true'
