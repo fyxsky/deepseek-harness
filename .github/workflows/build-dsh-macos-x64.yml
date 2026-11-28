@@ -202,8 +202,16 @@ jobs:
           echo "=== codesign ==="
           codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 || true
           echo "=== smoke: CLI --version ==="
-          ELECTRON_RUN_AS_NODE=1 "$APP/Contents/MacOS/DeepSeek Harness" \
-            "$APP/Contents/Resources/runtime/cli/bin/dsh" --version
+          # dsh 是 POSIX sh 启动脚本，不是 JS；直接执行它，由它自己 exec Electron。
+          CLI="$APP/Contents/Resources/runtime/cli/bin/dsh"
+          test -x "$CLI" || { echo "cli launcher not executable"; exit 1; }
+          sh -n "$CLI"
+          VERSION_OUT="$(ELECTRON_RUN_AS_NODE=1 "$CLI" --version 2>&1)"
+          echo "$VERSION_OUT"
+          case "$VERSION_OUT" in
+            *0.2.3-alpha.3*) echo "cli version ok" ;;
+            *) echo "unexpected cli version output"; exit 1 ;;
+          esac
           du -sh "$APP"
 
       - name: 打包发布件
