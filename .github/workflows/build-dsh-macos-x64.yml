@@ -84,10 +84,23 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # 只有 release 存在且资产齐全才算「已发布」。空 release（上一轮建了
+          # release 但上传失败）必须重跑，否则整个 job 会被全部跳过。
           if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
-            echo "release ${TAG} 已存在，跳过构建"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            ASSETS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+              --jq '[.assets[] | select(.state == "uploaded")] | length')"
+            ZIPS="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+              --jq '[.assets[].name | select(endswith(".zip"))] | length')"
+            echo "release ${TAG} 存在：资产 ${ASSETS} 个，zip ${ZIPS} 个"
+            if [ "${ASSETS}" -ge 3 ] && [ "${ZIPS}" -ge 1 ]; then
+              echo "已完整发布，跳过构建"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "资产不全，继续构建并补齐"
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+            fi
           else
+            echo "release ${TAG} 不存在，开始构建"
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
