@@ -248,6 +248,15 @@ jobs:
           } > "$RUNNER_TEMP/notes.md"
           head -20 "$RUNNER_TEMP/notes.md"
 
+      - name: 上传产物备份
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-mac-x64-${{ steps.tag.outputs.tag }}
+          path: ${{ runner.temp }}/release/*
+          retention-days: 7
+          if-no-files-found: error
+
       - name: 发布 release
         if: steps.exists.outputs.skip != 'true'
         env:
@@ -255,8 +264,37 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          gh release create "$TAG" \
-            --title "DSH ${TAG} · macOS Intel (x86_64)" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
-            --prerelease \
-            "$RUNNER_TEMP"/release/*
+          # 工作目录里没有 git 仓库（源码 clone 在 RUNNER_TEMP），gh release
+          # create 会去读本地 .git 而报 "not a git repository"。这里直接走
+          # REST API，不依赖任何本地仓库状态。
+          REPO="$GITHUB_REPOSITORY"
+          NOTES="$RUNNER_TEMP/notes.md"
+
+          if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
+            ID="$(gh api "repos/$REPO/releases/tags/$TAG" --jq .id)"
+            echo "release $TAG exists (id=$ID); will overwrite assets"
+          else
+            ID="$(gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_REF_NAME" \
+              -f name="DSH ${TAG} · macOS Intel (x86_64)" \
+              -F prerelease=true \
+              -f body="$(cat "$NOTES")" \
+              --jq .id)"
+            echo "created release $TAG (id=$ID)"
+          fi
+
+          for f in "$RUNNER_TEMP"/release/*; do
+            name="$(basename "$f")"
+            old="$(gh api "repos/$REPO/releases/$ID/assets?name=$name" --jq .id 2>/dev/null || true)"
+            if [ -n "${old:-}" ] && [ "$old" != "null" ]; then
+              gh api -X DELETE "repos/$REPO/releases/assets/$old" >/dev/null
+              echo "deleted previous asset $name"
+            fi
+            gh api -X POST "repos/$REPO/releases/$ID/assets?name=$name" \
+              -H "Content-Type: application/octet-stream" \
+              --input "$f" >/dev/null
+            echo "uploaded $name ($(du -h "$f" | cut -f1))"
+          done
+
+          gh api "repos/$REPO/releases/$ID" --jq '"release ready: \(.html_url)  assets=\(.assets|length)"'
