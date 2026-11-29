@@ -11,8 +11,13 @@ name: build-dsh-macos-x64
 #
 # 产物 release：tag 与上游一致，附件为
 #   - DeepSeek-Harness-mac-x64-<tag>.zip（保留符号链接与签名）
-#   - deepseek-harness-<version>-mac-x64-unsigned.dmg
+#   - deepseek-harness-<version>-mac-x64.dmg
 #   - SHA256SUMS.txt
+#
+# 签名：构建本身仍走 --unsigned（跳过公证与 Office smoke），产物出来后再用
+# 固定的自签证书重签一遍。这样 designated requirement 是
+# identifier "com.deepseek.harness" and certificate root = H"..."，
+# 跨构建稳定，macOS 的录屏/麦克风授权不会因为更新而失效。
 
 on:
   workflow_dispatch:
@@ -151,6 +156,26 @@ jobs:
           pnpm install --frozen-lockfile
           df -h /
 
+      - name: 导入签名证书
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # 自签证书只解决一件事：给 TCC 一个稳定的代码身份。
+          # ad-hoc 签名的 DR 是纯 cdhash，每次重编都变，授权随之失效。
+          KEYCHAIN="$RUNNER_TEMP/dsh-sign.keychain-db"
+          printf '%s' "$P12_BASE64" | base64 -D > "$RUNNER_TEMP/dsh-sign.p12"
+          security create-keychain -p "$P12_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$KEYCHAIN"
+          security unlock-keychain -p "$P12_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/dsh-sign.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$P12_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -p codesigning "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/dsh-sign.p12"
+
       - name: 关闭 LibreOffice smoke 门禁
         if: steps.exists.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/dsh-src
@@ -227,6 +252,30 @@ jobs:
           esac
           du -sh "$APP"
 
+      - name: 用固定证书重新签名
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
+        env:
+          KEYCHAIN: ${{ runner.temp }}/dsh-sign.keychain-db
+        run: |
+          set -euo pipefail
+          APP=".desktop-build/targets/mac-x64/unsigned-artifacts/mac/DeepSeek Harness.app"
+          ENT="scripts/macos-entitlements.plist"
+          test -f "$ENT" || { echo "missing entitlements"; exit 1; }
+
+          codesign --force --deep --sign "DSH Local Signing" --keychain "$KEYCHAIN" \
+            --options runtime --entitlements "$ENT" --timestamp=none "$APP"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv "$APP" 2>&1 | grep -E 'Identifier|flags'
+
+          DR="$(codesign -d -r- "$APP" 2>&1 | grep designated || true)"
+          echo "$DR"
+          case "$DR" in
+            *'certificate root = H"'*) echo "stable identity ok" ;;
+            *) echo "signature is not certificate-anchored; refusing to publish"; exit 1 ;;
+          esac
+
       - name: 打包发布件
         if: steps.exists.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}/dsh-src/apps/desktop
@@ -240,7 +289,17 @@ jobs:
           # ditto 保留符号链接、扩展属性与签名封条
           ditto -c -k --sequesterRsrc --keepParent "$OUT/mac/DeepSeek Harness.app" \
             "$STAGE/DeepSeek-Harness-mac-x64-${TAG}.zip"
-          cp "$OUT"/*.dmg "$STAGE/" 2>/dev/null || echo "no dmg"
+
+          # dmg 必须由重签后的 app 现做：electron-builder 出的那个还是 ad-hoc 签名
+          DMGROOT="$RUNNER_TEMP/dmgroot"
+          rm -rf "$DMGROOT"; mkdir -p "$DMGROOT"
+          ditto "$OUT/mac/DeepSeek Harness.app" "$DMGROOT/DeepSeek Harness.app"
+          ln -s /Applications "$DMGROOT/Applications"
+          VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+            "$DMGROOT/DeepSeek Harness.app/Contents/Info.plist")
+          hdiutil create -volname "DeepSeek Harness" -srcfolder "$DMGROOT" -ov -format UDZO \
+            "$STAGE/deepseek-harness-${VER}-mac-x64.dmg" >/dev/null
+
           ( cd "$STAGE" && shasum -a 256 * > SHA256SUMS.txt )
           ls -lh "$STAGE"
 
